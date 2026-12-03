@@ -1,5 +1,15 @@
-'paths' => ['api/*'],
-'allowed_origins' => [
-'https://dekkal-app.onrender.com',
-'http://localhost:4200',
-],
+<?php
+
+return [
+    'paths' => ['api/*'],
+    'allowed_methods' => ['*'],
+    'allowed_origins' => [
+        'http://localhost:4200',
+        'https://dekkal-app.onrender.com',
+    ],
+    'allowed_origins_patterns' => [],
+    'allowed_headers' => ['*'],
+    'exposed_headers' => [],
+    'max_age' => 0,
+    'supports_credentials' => false,
+];
