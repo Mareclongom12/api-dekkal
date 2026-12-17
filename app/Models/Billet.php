@@ -8,7 +8,9 @@ class Billet extends Model
 {
     protected $fillable = [
         'user_id', 'evenement_id', 'qr_code',
-        'prix', 'type_billet', 'statut', 'date_achat'
+        'prix', 'type_billet', 'statut', 'date_achat',
+        'rangee', 'numero', 'zone',
+        'montant_rembourse', 'date_annulation'
     ];
 
     public function participant()

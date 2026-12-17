@@ -44,4 +44,5 @@ Route::middleware('auth:sanctum')->group(function () {
     // Espace organisateur
     Route::get('/organisateur/statistiques', [OrganisateurController::class, 'statistiques']);
     Route::get('/organisateur/evenements/{evenement}/participants', [OrganisateurController::class, 'participants']);
+    Route::get('/evenements/{evenement}/places', [BilletController::class, 'places']);
 });

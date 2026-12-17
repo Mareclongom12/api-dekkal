@@ -10,7 +10,13 @@ class Evenement extends Model
     protected $fillable = [
         'user_id', 'categorie_id', 'titre', 'description',
         'date_debut', 'date_fin', 'lieu', 'capacite',
-        'prix_billet', 'affiche', 'statut'
+        'prix_billet', 'affiche', 'statut',
+        'plan_actif', 'nb_rangees', 'places_par_rangee',
+        'nb_rangees_vip', 'prix_vip'
+    ];
+
+    protected $casts = [
+        'plan_actif' => 'boolean',
     ];
 
     protected $appends = ['affiche_url'];
