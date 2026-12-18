@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\Billet;
 use App\Models\Evenement;
 use Carbon\Carbon;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -19,6 +20,11 @@ class BilletController extends Controller
 
     // Part remboursée lors de l'annulation d'un billet payé
     private const TAUX_REMBOURSEMENT = 0.5;
+
+    // Nombre maximum de places par achat
+    private const MAX_PLACES_PAR_ACHAT = 10;
+
+    private const STATUTS_ACTIFS = ['en_attente', 'paye', 'confirme', 'utilise'];
 
     // Libère les réservations non payées trop anciennes (aucune tâche planifiée nécessaire)
     private function libererReservationsExpirees(): void
@@ -47,7 +53,7 @@ class BilletController extends Controller
 
         $prises = Billet::where('evenement_id', $evenement->id)
             ->whereNotNull('rangee')
-            ->whereIn('statut', ['en_attente', 'paye', 'confirme', 'utilise'])
+            ->whereIn('statut', self::STATUTS_ACTIFS)
             ->get(['rangee', 'numero']);
 
         return response()->json([
@@ -64,8 +70,11 @@ class BilletController extends Controller
     public function store(Request $request)
     {
         $request->validate([
-            'evenement_id' => 'required|exists:evenements,id',
-            'type_billet'  => 'required|string|max:50',
+            'evenement_id'     => 'required|exists:evenements,id',
+            'type_billet'      => 'required|string|max:50',
+            'places'           => 'nullable|array|min:1|max:' . self::MAX_PLACES_PAR_ACHAT,
+            'places.*.rangee'  => 'required_with:places|integer|min:1',
+            'places.*.numero'  => 'required_with:places|integer|min:1',
         ]);
 
         $evenement = Evenement::findOrFail($request->evenement_id);
@@ -84,34 +93,110 @@ class BilletController extends Controller
 
         $this->libererReservationsExpirees();
 
-        // Verrou + transaction : évite que deux réservations simultanées dépassent la capacité
-        $billet = DB::transaction(function () use ($request, $evenement) {
-            Evenement::where('id', $evenement->id)->lockForUpdate()->first();
+        $avecPlan = (bool) $evenement->plan_actif;
+        $places = $request->input('places', []);
 
-            // Les billets en attente réservent aussi une place
-            $placesPrises = Billet::where('evenement_id', $evenement->id)
-                ->whereIn('statut', ['en_attente', 'paye', 'confirme', 'utilise'])
-                ->count();
-
-            if ($placesPrises >= $evenement->capacite) {
-                return null;
+        if ($avecPlan) {
+            if (empty($places)) {
+                return response()->json([
+                    'message' => 'Choisissez au moins une place sur le plan.'
+                ], 422);
             }
 
-            return Billet::create([
-                'user_id'      => $request->user()->id,
-                'evenement_id' => $evenement->id,
-                'qr_code'      => (string) Str::uuid(),
-                'prix'         => $evenement->prix_billet,
-                'type_billet'  => $request->type_billet,
-                'statut'       => 'en_attente',
-            ]);
-        });
+            // Chaque place doit exister sur le plan et ne figurer qu'une fois
+            $vues = [];
+            foreach ($places as $p) {
+                $cle = $p['rangee'] . '-' . $p['numero'];
 
-        if (! $billet) {
+                if ($p['rangee'] > $evenement->nb_rangees || $p['numero'] > $evenement->places_par_rangee) {
+                    return response()->json(['message' => 'Place inexistante sur le plan.'], 422);
+                }
+                if (isset($vues[$cle])) {
+                    return response()->json(['message' => 'Une même place est sélectionnée deux fois.'], 422);
+                }
+                $vues[$cle] = true;
+            }
+        }
+
+        try {
+            // Verrou + transaction : évite que deux réservations simultanées dépassent la capacité
+            $resultat = DB::transaction(function () use ($request, $evenement, $avecPlan, $places) {
+                Evenement::where('id', $evenement->id)->lockForUpdate()->first();
+
+                $quantite = $avecPlan ? count($places) : 1;
+
+                // Les billets en attente réservent aussi une place
+                $placesPrises = Billet::where('evenement_id', $evenement->id)
+                    ->whereIn('statut', self::STATUTS_ACTIFS)
+                    ->count();
+
+                if ($placesPrises + $quantite > $evenement->capacite) {
+                    return 'complet';
+                }
+
+                if (! $avecPlan) {
+                    return [Billet::create([
+                        'user_id'      => $request->user()->id,
+                        'evenement_id' => $evenement->id,
+                        'qr_code'      => (string) Str::uuid(),
+                        'prix'         => $evenement->prix_billet,
+                        'type_billet'  => $request->type_billet,
+                        'statut'       => 'en_attente',
+                    ])];
+                }
+
+                $billets = [];
+
+                foreach ($places as $p) {
+                    $dejaPrise = Billet::where('evenement_id', $evenement->id)
+                        ->where('rangee', $p['rangee'])
+                        ->where('numero', $p['numero'])
+                        ->whereIn('statut', self::STATUTS_ACTIFS)
+                        ->exists();
+
+                    if ($dejaPrise) {
+                        return 'place_prise';
+                    }
+
+                    $vip = $p['rangee'] <= (int) $evenement->nb_rangees_vip;
+
+                    $billets[] = Billet::create([
+                        'user_id'      => $request->user()->id,
+                        'evenement_id' => $evenement->id,
+                        'qr_code'      => (string) Str::uuid(),
+                        'prix'         => $vip ? $evenement->prix_vip : $evenement->prix_billet,
+                        'type_billet'  => $vip ? 'vip' : 'standard',
+                        'statut'       => 'en_attente',
+                        'rangee'       => $p['rangee'],
+                        'numero'       => $p['numero'],
+                        'zone'         => $vip ? 'vip' : 'standard',
+                    ]);
+                }
+
+                return $billets;
+            });
+        } catch (UniqueConstraintViolationException $e) {
+            return response()->json([
+                'message' => 'Une des places vient d\'être prise. Choisissez-en une autre.'
+            ], 409);
+        }
+
+        if ($resultat === 'complet') {
             return response()->json(['message' => 'Plus de billets disponibles.'], 400);
         }
 
-        return response()->json($billet, 201);
+        if ($resultat === 'place_prise') {
+            return response()->json([
+                'message' => 'Une des places vient d\'être prise. Choisissez-en une autre.'
+            ], 409);
+        }
+
+        // Événement sans plan : on renvoie le billet seul, comme avant
+        if (! $avecPlan) {
+            return response()->json($resultat[0], 201);
+        }
+
+        return response()->json(['billets' => $resultat], 201);
     }
 
     public function show(Request $request, Billet $billet)

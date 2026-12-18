@@ -12,6 +12,7 @@ use Illuminate\Validation\ValidationException;
 class EvenementController extends Controller
 {
     private const STATUTS_VENDUS = ['paye', 'confirme', 'utilise'];
+    private const STATUTS_ACTIFS = ['en_attente', 'paye', 'confirme', 'utilise'];
     private const STATUTS = ['brouillon', 'publie', 'termine', 'annule'];
 
     private function peutGerer(Request $request, Evenement $evenement): bool
@@ -40,6 +41,94 @@ class EvenementController extends Controller
         if ($chemin && str_starts_with($chemin, 'affiches/')) {
             File::delete(public_path($chemin));
         }
+    }
+
+    // Règles de validation du plan de salle (communes à la création et à la modification)
+    private function reglesPlan(): array
+    {
+        return [
+            'plan_actif'        => 'sometimes|nullable|boolean',
+            'nb_rangees'        => 'sometimes|nullable|integer|min:1|max:100',
+            'places_par_rangee' => 'sometimes|nullable|integer|min:1|max:100',
+            'nb_rangees_vip'    => 'sometimes|nullable|integer|min:0|max:100',
+            'prix_vip'          => 'sometimes|nullable|numeric|min:0',
+        ];
+    }
+
+    // Vérifie la cohérence du plan et calcule la capacité (rangées x places)
+    private function appliquerPlan(array $donnees, ?Evenement $evenement = null): array
+    {
+        if (! array_key_exists('plan_actif', $donnees)) {
+            return $donnees;
+        }
+
+        $actif = filter_var($donnees['plan_actif'], FILTER_VALIDATE_BOOLEAN);
+
+        if (! $actif) {
+            return [
+                ...$donnees,
+                'plan_actif'        => false,
+                'nb_rangees'        => null,
+                'places_par_rangee' => null,
+                'nb_rangees_vip'    => 0,
+                'prix_vip'          => null,
+            ];
+        }
+
+        $rangees = (int) ($donnees['nb_rangees'] ?? $evenement?->nb_rangees ?? 0);
+        $places  = (int) ($donnees['places_par_rangee'] ?? $evenement?->places_par_rangee ?? 0);
+        $vip     = (int) ($donnees['nb_rangees_vip'] ?? 0);
+        $prixVip = $donnees['prix_vip'] ?? null;
+
+        if ($rangees < 1 || $places < 1) {
+            throw ValidationException::withMessages([
+                'nb_rangees' => 'Indiquez le nombre de rangées et de places par rangée.',
+            ]);
+        }
+
+        if ($vip > $rangees) {
+            throw ValidationException::withMessages([
+                'nb_rangees_vip' => 'Le nombre de rangées VIP ne peut pas dépasser le nombre de rangées.',
+            ]);
+        }
+
+        if ($vip > 0 && ($prixVip === null || (float) $prixVip <= 0)) {
+            throw ValidationException::withMessages([
+                'prix_vip' => 'Indiquez le prix des places VIP.',
+            ]);
+        }
+
+        return [
+            ...$donnees,
+            'plan_actif'        => true,
+            'nb_rangees'        => $rangees,
+            'places_par_rangee' => $places,
+            'nb_rangees_vip'    => $vip,
+            'prix_vip'          => $vip > 0 ? $prixVip : null,
+            'capacite'          => $rangees * $places,
+        ];
+    }
+
+    // Le plan ne peut plus changer dès qu'un billet actif existe
+    private function planModifie(array $donnees, Evenement $evenement): bool
+    {
+        $nouveau = [
+            (int) ($donnees['plan_actif'] ?? false),
+            (int) ($donnees['nb_rangees'] ?? 0),
+            (int) ($donnees['places_par_rangee'] ?? 0),
+            (int) ($donnees['nb_rangees_vip'] ?? 0),
+            (float) ($donnees['prix_vip'] ?? 0),
+        ];
+
+        $actuel = [
+            (int) $evenement->plan_actif,
+            (int) ($evenement->nb_rangees ?? 0),
+            (int) ($evenement->places_par_rangee ?? 0),
+            (int) ($evenement->nb_rangees_vip ?? 0),
+            (float) ($evenement->prix_vip ?? 0),
+        ];
+
+        return $nouveau !== $actuel;
     }
 
     // Liste des événements, avec recherche, filtres et tri
@@ -116,9 +205,12 @@ class EvenementController extends Controller
             'prix_billet'  => 'required|numeric|min:0',
             'statut'       => 'nullable|in:' . implode(',', self::STATUTS),
             'affiche'      => 'nullable|image|mimes:jpg,jpeg,png,webp|max:2048',
+            ...$this->reglesPlan(),
         ]);
 
         unset($donnees['affiche']);
+
+        $donnees = $this->appliquerPlan($donnees);
 
         $evenement = Evenement::create([
             ...$donnees,
@@ -158,6 +250,7 @@ class EvenementController extends Controller
             'prix_billet'  => 'sometimes|numeric|min:0',
             'statut'       => 'sometimes|in:' . implode(',', self::STATUTS),
             'affiche'      => 'nullable|image|mimes:jpg,jpeg,png,webp|max:2048',
+            ...$this->reglesPlan(),
         ]);
 
         unset($donnees['affiche']);
@@ -169,6 +262,19 @@ class EvenementController extends Controller
             throw ValidationException::withMessages([
                 'date_fin' => 'La date de fin doit être après la date de début.',
             ]);
+        }
+
+        $donnees = $this->appliquerPlan($donnees, $evenement);
+
+        // Plan de salle : interdit de le changer une fois des billets créés
+        if (array_key_exists('plan_actif', $donnees) && $this->planModifie($donnees, $evenement)) {
+            $existe = $evenement->billets()->whereIn('statut', self::STATUTS_ACTIFS)->exists();
+
+            if ($existe) {
+                throw ValidationException::withMessages([
+                    'plan_actif' => 'Le plan de salle ne peut plus être modifié : des billets ont déjà été réservés ou vendus.',
+                ]);
+            }
         }
 
         if (isset($donnees['capacite'])) {
